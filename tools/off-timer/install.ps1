@@ -17,7 +17,7 @@ if (-not (Test-Path $exe)) {
 $dest = Join-Path $env:LOCALAPPDATA "Programs\off-timer"
 New-Item -ItemType Directory -Force $dest | Out-Null
 Get-Process off-timer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $dest "off-timer.exe") } | ForEach-Object {
-    throw "끄기 타이머가 실행 중이에요. 창을 닫고 다시 실행해 주세요."
+    throw "끄기 타이머가 실행 중이에요. 창이나 트레이 아이콘(우클릭 → 종료)으로 완전히 끈 뒤 다시 실행해 주세요."
 }
 Copy-Item $exe (Join-Path $dest "off-timer.exe") -Force
 

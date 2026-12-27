@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 //! 끄기 타이머: 고른 프로그램과 PC를 정한 시간 뒤에(또는 조건이 되면) 끈다.
 
+mod tray;
 mod win;
 
 use std::collections::VecDeque;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
@@ -11,6 +13,7 @@ use eframe::egui::{
     Layout, RichText, ScrollArea, Stroke, TextEdit, ViewportBuilder, ViewportCommand,
     vec2,
 };
+use tray::{Cmd, Tray};
 use win::{AppEntry, PcAction};
 
 /// 정상 종료 요청 뒤 강제 종료까지 기다리는 시간.
@@ -19,14 +22,18 @@ const GRACE_SECS: u64 = 30;
 const WARN_SECS: u64 = 60;
 /// 경고 창의 "미루기" 시간.
 const SNOOZE_SECS: u64 = 10 * 60;
-/// 빠른 버튼(분).
-const QUICK: [(&str, u64); 3] = [("30분", 30), ("1시간", 60), ("2시간", 120)];
+/// 빠른 버튼(분). 누를 때마다 입력칸의 시간에 더한다.
+const QUICK: [(&str, u64); 3] = [("+30분", 30), ("+1시간", 60), ("+2시간", 120)];
+/// 정할 수 있는 가장 긴 시간(분).
+const MAX_MIN: u64 = 7 * 24 * 60;
 /// 조건 끄기에서 받는 속도·CPU 사용률을 평균 내는 구간(초). 잠깐 튀는 값에 흔들리지 않게 한다.
 const AVG_SECS: f64 = 10.0;
 /// 조건 끄기 "프로그램이 꺼지면"에서 사라진 뒤 다시 확인하는 시간(스스로 다시 켜지는 설치 프로그램 대비).
 const GONE_SECS: u64 = 5;
 
 fn main() -> eframe::Result {
+    // 이미 켜져 있으면(트레이에 숨어 있어도) 그 창을 열고 끝낸다.
+    let Some(show_signal) = win::single_instance() else { return Ok(()) };
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("끄기 타이머")
@@ -45,7 +52,10 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
-            Ok(Box::new(OffTimer::new()))
+            let (sink, cmds) = tray::cmd_channel(&cc.egui_ctx);
+            let s = sink.clone();
+            show_signal.listen(move || s.send(Cmd::Open));
+            Ok(Box::new(OffTimer::new(Tray::new(sink), cmds)))
         }),
     )
 }
@@ -145,10 +155,24 @@ fn parse_when(s: &str) -> Result<u64, String> {
         return Ok(if target > now { target - now } else { target + 86_400 - now });
     }
     let min: u64 = s.parse().map_err(|_| "분은 숫자로, 시각은 02:30처럼 넣어 주세요")?;
-    if min == 0 || min > 7 * 24 * 60 {
+    if min == 0 || min > MAX_MIN {
         return Err("1분 ~ 7일 사이로 넣어 주세요".into());
     }
     Ok(min * 60)
+}
+
+/// 입력칸 값에 분을 더한다. "90" → "120", "02:30" → "03:00". 비었거나 잘못된 값이면 더할 값만 남긴다.
+fn add_minutes(s: &str, add: u64) -> String {
+    let s = s.trim();
+    if parse_when(s).is_err() {
+        return add.to_string();
+    }
+    if let Some((h, m)) = s.split_once(':') {
+        let n = |v: &str| v.trim().parse::<u64>().unwrap_or(0);
+        let t = (n(h) * 60 + n(m) + add) % (24 * 60);
+        return format!("{:02}:{:02}", t / 60, t % 60);
+    }
+    (s.parse::<u64>().unwrap_or(0) + add).min(MAX_MIN).to_string()
 }
 
 /// 지금부터 secs초 뒤의 시각을 "오후 11:42" 꼴로.
@@ -169,6 +193,17 @@ fn clock_after(secs: u64) -> String {
 fn fmt_left(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// 트레이에 보일 남은 시간. 분 단위로 올림해서 1분에 한 번만 바뀐다.
+fn fmt_left_min(secs: u64) -> String {
+    let min = secs.div_ceil(60);
+    match (min / 60, min % 60) {
+        _ if secs < 60 => "1분 미만".into(),
+        (0, m) => format!("{m}분"),
+        (h, 0) => format!("{h}시간"),
+        (h, m) => format!("{h}시간 {m}분"),
+    }
 }
 
 fn secs_until(deadline: SystemTime, now: SystemTime) -> u64 {
@@ -403,23 +438,31 @@ struct OffTimer {
     allow_exit: bool,
     awake: bool,
     raised: bool,
+
+    tray: Option<Tray>,
+    /// 트레이와 두 번째 실행에서 온 요청.
+    cmds: Receiver<Cmd>,
+    /// 창을 트레이로 숨겨 둔 상태.
+    hidden: bool,
+    /// "트레이에서 계속 돌아요" 알림을 이미 띄웠는지(켤 때마다 한 번).
+    tray_told: bool,
 }
 
 impl OffTimer {
-    fn new() -> Self {
+    fn new(tray: Option<Tray>, cmds: Receiver<Cmd>) -> Self {
         Self {
             apps: win::list_apps(),
             last_refresh: SystemTime::now(),
             search: String::new(),
             selected: None,
-            prog_when: "60".into(),
+            prog_when: String::new(),
             prog_force: true,
             prog_msg: None,
             timers: Vec::new(),
             next_id: 1,
             pc_action: PcAction::Shutdown,
             pc_mode: PcMode::Time,
-            pc_when: "120".into(),
+            pc_when: String::new(),
             pc_force: false,
             pc: None,
             pc_msg: None,
@@ -435,11 +478,39 @@ impl OffTimer {
             allow_exit: false,
             awake: false,
             raised: false,
+            tray,
+            cmds,
+            hidden: false,
+            tray_told: false,
         }
     }
 
     fn any_active(&self) -> bool {
         self.pc.is_some() || self.timers.iter().any(ProgTimer::active)
+    }
+
+    fn open_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.hidden = false;
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.hidden = true;
+        self.confirm_exit = false;
+        if !self.tray_told {
+            self.tray_told = true;
+            if let Some(t) = &self.tray {
+                t.notify("끄기 타이머가 계속 돌고 있어요", "창을 다시 열거나 완전히 끄려면 트레이 아이콘을 누르세요.");
+            }
+        }
+    }
+
+    /// 트레이 아이콘에 마우스를 올렸을 때 보일 글.
+    fn tray_tip(&self, now: SystemTime) -> String {
+        tray_tip(self.pc.as_ref(), &self.timers, now)
     }
 
     fn refresh_apps(&mut self) {
@@ -501,6 +572,30 @@ impl OffTimer {
     }
 }
 
+/// 트레이 아이콘 설명: PC 타이머 한 줄 + 프로그램 타이머 한 줄(가장 먼저 꺼질 것).
+fn tray_tip(pc: Option<&PcRun>, timers: &[ProgTimer], now: SystemTime) -> String {
+    let mut lines = vec!["끄기 타이머".to_string()];
+    if let Some(run) = pc {
+        let action = run.action.label();
+        lines.push(if run.cond.is_some() && !run.warning {
+            format!("PC {action}: 조건 기다리는 중")
+        } else {
+            format!("PC {action}: {} 남음", fmt_left_min(secs_until(run.deadline, now)))
+        });
+    }
+    let active: Vec<&ProgTimer> = timers.iter().filter(|t| t.active()).collect();
+    if let Some(t) = active.iter().min_by_key(|t| t.deadline) {
+        // 설명은 127자까지라 긴 이름은 줄인다.
+        let name: String = t.exe.chars().take(40).collect();
+        let more = if active.len() > 1 { format!(" (외 {}개)", active.len() - 1) } else { String::new() };
+        lines.push(format!("{name}: {} 남음{more}", fmt_left_min(secs_until(t.deadline, now))));
+    }
+    if lines.len() == 1 {
+        lines.push("돌고 있는 타이머 없음".into());
+    }
+    lines.join("\n")
+}
+
 fn force_result(exe: &str) -> ProgState {
     match win::kill(exe) {
         (_, 0) => ProgState::Done("강제로 껐어요".into()),
@@ -525,32 +620,54 @@ impl eframe::App for OffTimer {
             self.awake = active;
         }
 
-        if now.duration_since(self.last_refresh).unwrap_or_default() >= Duration::from_secs(3) {
+        if !self.hidden && now.duration_since(self.last_refresh).unwrap_or_default() >= Duration::from_secs(3) {
             self.refresh_apps();
         }
 
-        // 타이머가 있는데 창을 닫으려 하면 먼저 묻는다.
+        while let Ok(cmd) = self.cmds.try_recv() {
+            match cmd {
+                Cmd::Open => self.open_window(ctx),
+                // 타이머가 있는데 종료하려 하면 창을 열어 먼저 묻는다.
+                Cmd::Quit if active => {
+                    self.open_window(ctx);
+                    self.confirm_exit = true;
+                }
+                Cmd::Quit => {
+                    self.allow_exit = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+
+        // 타이머가 있는데 창을 닫으면 끄지 않고 트레이로 숨긴다. 타이머가 없으면 그대로 꺼진다.
+        let warning = self.pc.as_ref().is_some_and(|r| r.warning);
         if ctx.input(|i| i.viewport().close_requested()) && active && !self.allow_exit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            self.confirm_exit = true;
+            if self.tray.is_none() {
+                self.open_window(ctx);
+                self.confirm_exit = true;
+            } else if !warning {
+                self.hide_to_tray(ctx);
+            }
+            // 경고 중에는 숨기지 않는다(취소·미루기를 못 본 채 PC가 꺼지지 않게).
         }
 
         // 경고 시간이 되면 창을 다시 띄워 맨 위에 둔다. 경고가 끝나면 원래대로.
         // (내려 둔 창에서 별도 경고 창을 만들면 egui 0.37이 멈춰서 같은 창 안에 경고를 띄운다.)
-        let warning = self.pc.as_ref().is_some_and(|r| r.warning);
         if warning && !self.raised {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.open_window(ctx);
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
             self.raised = true;
         } else if !warning && self.raised {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(egui::UserAttentionType::Reset));
             self.raised = false;
+        }
+
+        let tip = self.tray_tip(now);
+        if let Some(t) = &mut self.tray {
+            t.set_tip(tip);
         }
 
         ctx.request_repaint_after(Duration::from_millis(if active { 250 } else { 1000 }));
@@ -584,14 +701,16 @@ fn msg_line(ui: &mut egui::Ui, msg: &mut Option<String>) {
     });
 }
 
-/// 30분/1시간/2시간 버튼 + 직접 입력칸 + 언제인지 미리보기.
+/// 누를 때마다 더해지는 시간 버튼 + 지우기 + 직접 입력칸 + 언제인지 미리보기.
 fn when_ui(ui: &mut egui::Ui, value: &mut String, verb: &str) -> Option<u64> {
     ui.horizontal(|ui| {
         for (label, min) in QUICK {
-            let on = value.trim() == min.to_string();
-            if ui.add(Button::new(label).selected(on)).clicked() {
-                *value = min.to_string();
+            if ui.button(label).clicked() {
+                *value = add_minutes(value, min);
             }
+        }
+        if ui.add_enabled(!value.is_empty(), Button::new("지우기")).clicked() {
+            value.clear();
         }
         ui.add(
             TextEdit::singleline(value)
@@ -599,6 +718,10 @@ fn when_ui(ui: &mut egui::Ui, value: &mut String, verb: &str) -> Option<u64> {
                 .desired_width(ui.available_width()),
         );
     });
+    if value.trim().is_empty() {
+        ui.label(RichText::new("시간을 넣어 주세요. 버튼은 누를 때마다 더해져요").weak());
+        return None;
+    }
     match parse_when(value) {
         Ok(secs) => {
             ui.label(RichText::new(format!("→ {}에 {verb}", clock_after(secs))).weak());
@@ -822,6 +945,9 @@ impl OffTimer {
             format!("{WARN_SECS}초 전에 경고 창이 떠요. 타이머가 도는 동안은 PC가 저절로 절전에 들어가지 않아요.")
         };
         ui.label(RichText::new(note).weak().small());
+        if self.tray.is_some() && self.any_active() {
+            ui.label(RichText::new("창을 닫아도 트레이에서 계속 돌아요.").weak().small());
+        }
 
         msg_line(ui, &mut self.pc_msg);
     }
@@ -1061,13 +1187,13 @@ impl OffTimer {
         let modal = egui::Modal::new(egui::Id::unique("confirm-exit")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.label(bold("타이머가 남아 있어요", 16.0));
-            ui.label("창을 닫으면 모든 타이머가 취소돼요.");
+            ui.label("종료하면 모든 타이머가 취소돼요.");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("계속 두기").clicked() {
                     self.confirm_exit = false;
                 }
-                if ui.button("모두 취소하고 닫기").clicked() {
+                if ui.button("모두 취소하고 종료").clicked() {
                     self.confirm_exit = false;
                     self.allow_exit = true;
                     self.pc = None;
@@ -1167,6 +1293,51 @@ mod tests {
         let mut c = net_run(100.0, 1, false);
         assert!(s.net_bps().is_none());
         assert!(!c.check(SystemTime::now() + Duration::from_secs(3600), &s));
+    }
+
+    #[test]
+    fn quick_buttons_add_up() {
+        assert_eq!(add_minutes("", 30), "30");
+        assert_eq!(add_minutes(&add_minutes("", 30), 60), "90");
+        assert_eq!(add_minutes(" 45 ", 120), "165");
+        assert_eq!(add_minutes("02:30", 30), "03:00");
+        assert_eq!(add_minutes("23:50", 30), "00:20");
+        assert_eq!(add_minutes("abc", 60), "60");
+        assert_eq!(add_minutes(&MAX_MIN.to_string(), 30), MAX_MIN.to_string());
+    }
+
+    #[test]
+    fn tray_tip_shows_what_is_left() {
+        let now = SystemTime::now();
+        let prog = |exe: &str, min: u64, state| ProgTimer {
+            id: 0,
+            exe: exe.into(),
+            deadline: now + Duration::from_secs(min * 60),
+            force: true,
+            state,
+        };
+        let mut pc = PcRun {
+            action: PcAction::Shutdown,
+            force: false,
+            deadline: now + Duration::from_secs(90 * 60),
+            warning: false,
+            cond: None,
+        };
+        assert_eq!(tray_tip(None, &[], now), "끄기 타이머\n돌고 있는 타이머 없음");
+        let timers = [
+            prog("b.exe", 60, ProgState::Waiting),
+            prog("a.exe", 5, ProgState::Waiting),
+            prog("c.exe", 1, ProgState::Done(String::new())),
+        ];
+        assert_eq!(
+            tray_tip(Some(&pc), &timers, now),
+            "끄기 타이머\nPC 종료: 1시간 30분 남음\na.exe: 5분 남음 (외 1개)"
+        );
+        pc.cond = Some(net_run(100.0, 5, true));
+        assert_eq!(tray_tip(Some(&pc), &[], now), "끄기 타이머\nPC 종료: 조건 기다리는 중");
+        // Windows 제한(끝 표시 포함 128자)을 넘지 않는다.
+        let long = [prog(&"가".repeat(200), 100, ProgState::Waiting), prog("b.exe", 200, ProgState::Waiting)];
+        assert!(tray_tip(Some(&pc), &long, now).encode_utf16().count() < 128);
     }
 
     #[test]

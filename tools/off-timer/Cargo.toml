@@ -1,21 +1,24 @@
 [package]
 name = "off-timer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "프로그램과 PC를 정한 시간 뒤에 끄는 타이머"
 license = "MIT"
 
 [dependencies]
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+tray-icon = { version = "0.27.0", default-features = false }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

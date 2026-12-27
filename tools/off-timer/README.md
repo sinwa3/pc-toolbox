@@ -2,13 +2,14 @@
 
 **용도**: 고른 프로그램을 정한 시간 뒤에 끄고, PC도 정한 시간 뒤에(또는 다운로드·작업이 끝나면) 종료·다시 시작·절전·최대 절전한다. 프로그램 타이머는 여러 개를 동시에 걸 수 있고, PC 타이머와 따로 돈다.
 
-Rust + egui(eframe)로 만든 이유: 실행 파일 하나(약 5MB)로 끝나서 Python 없는 PC에서도 바로 쓸 수 있고, 켜지는 속도가 빠르고 메모리를 적게 쓴다(사용자 선택). 기존 무료 프로그램 중 Wise Auto Shutdown은 같은 회사 제품 광고가 있고, AutoClose 무료판은 작업 2개·30분 제한이 있어 직접 만들었다.
+Rust + egui(eframe)로 만든 이유: 실행 파일 하나(약 6MB)로 끝나서 Python 없는 PC에서도 바로 쓸 수 있고, 켜지는 속도가 빠르고 메모리를 적게 쓴다(사용자 선택). 기존 무료 프로그램 중 Wise Auto Shutdown은 같은 회사 제품 광고가 있고, AutoClose 무료판은 작업 2개·30분 제한이 있어 직접 만들었다.
 
 ## 사용법
 
 ### 프로그램 끄기
 1. 목록에서 끌 프로그램을 고른다. 창이 떠 있는 프로그램만 나오고, 실행 파일 이름(예: `chrome.exe`)으로 묶인다. 3초마다 자동으로 새로 읽고, 검색칸으로 좁힐 수 있다.
-2. 시간을 정한다. **30분 / 1시간 / 2시간** 버튼을 누르거나 입력칸에 직접 넣는다.
+2. 시간을 정한다. **+30분 / +1시간 / +2시간** 버튼을 누르거나 입력칸에 직접 넣는다.
+   - 버튼은 누를 때마다 더해진다: +30분 → +1시간 = 90분. 시각(`02:30`)에도 더해진다. **지우기**로 비운다.
    - 숫자만 넣으면 분: `90` → 90분 뒤
    - `:`를 넣으면 시각: `02:30` → 오전 2시 30분(이미 지났으면 내일)
    - 아래에 "→ 오후 11:42에 꺼져요"처럼 언제인지 미리 보인다.
@@ -44,7 +45,11 @@ Rust + egui(eframe)로 만든 이유: 실행 파일 하나(약 5MB)로 끝나서
 
 ### 그 밖의 동작
 - 타이머가 하나라도 돌고 있으면 PC가 저절로 절전에 들어가지 않는다. 이 프로그램이 켜져 있는 동안만 적용되고 전원 설정은 바꾸지 않는다.
-- 타이머가 남아 있는데 창을 닫으면 "모두 취소하고 닫기"를 한 번 더 묻는다. 창을 닫으면 타이머도 모두 사라진다. 창은 닫지 말고 내려(최소화) 둔다.
+- 타이머가 돌고 있을 때 창을 닫으면(X) 꺼지지 않고 트레이로 숨어 계속 돈다. 처음 숨을 때 Windows 알림으로 알려 준다. 타이머가 없으면 X로 완전히 꺼진다.
+  - 트레이 아이콘: 클릭하면 창이 열리고, 마우스를 올리면 남은 시간이 보인다. 우클릭 → **열기 / 종료**. 타이머가 남아 있을 때 종료하면 "모두 취소하고 종료"를 한 번 더 묻는다.
+  - PC 끄기 60초 경고는 트레이에 있어도 창이 다시 떠서 보여 준다. 경고 중에는 X를 눌러도 숨지 않는다(취소·10분 미루기를 고른다).
+  - 트레이에 숨은 뒤 타이머가 모두 끝나도 저절로 꺼지지 않는다. 결과를 보려면 창을 연다.
+- 이미 켜져 있을 때 또 실행하면 새로 켜지지 않고 먼저 켜진 창이 열린다.
 - 설정·기록은 저장하지 않는다.
 - 다크/라이트는 Windows 설정을 따른다.
 
@@ -70,7 +75,7 @@ cargo build --release
 - 설치: `install.bat` 더블클릭
 - 제거: `uninstall.bat` 더블클릭 (복사한 exe 폴더와 시작 메뉴 바로가기를 지운다)
 
-업데이트는 소스를 받은 뒤 `cargo build --release` → `install.bat`을 다시 실행한다(실행 중이면 먼저 창을 닫는다).
+업데이트는 소스를 받은 뒤 `cargo build --release` → `install.bat`을 다시 실행한다(실행 중이면 먼저 완전히 끈다: 트레이 아이콘 우클릭 → 종료).
 
 ## 시험용
 
@@ -82,9 +87,10 @@ $env:OFF_TIMER_DRY_RUN = "1"; .\target\release\off-timer.exe
 
 ## 배포 (새 버전 올리기)
 
-1. `Cargo.toml`의 `version`을 올린다.
-2. `powershell -NoProfile -ExecutionPolicy Bypass -File release.ps1 -Version <버전> [-NotesFile 설명.md]`
-   - release 빌드 → `cargo about generate`로 `THIRD-PARTY-LICENSES.txt`(라이브러리·글꼴 저작권 표시와 라이선스 전문) 생성 → GitHub 릴리즈 `off-timer-v<버전>`에 exe와 함께 올린다. 같은 태그가 있으면 파일만 덮어쓴다.
+1. `Cargo.toml`의 `version`을 올리고 `CHANGELOG.md` 맨 위에 바뀐 점을 적는다(양식은 그 파일 안).
+2. `powershell -NoProfile -ExecutionPolicy Bypass -File release.ps1 -Version <버전>`
+   - release 빌드 → `cargo about generate`로 `THIRD-PARTY-LICENSES.txt`(라이브러리·글꼴 저작권 표시와 라이선스 전문) 생성 → GitHub 릴리즈 `off-timer-v<버전>`에 exe와 함께 올린다. 같은 태그가 있으면 파일을 덮어쓰고 글도 맞춘다.
+   - 릴리즈 제목과 글은 `CHANGELOG.md`의 그 버전 부분에 받는 파일 표(SHA256)를 붙여 만든다. 글만 고칠 때는 `-NotesOnly`.
    - `-NoticesOnly`로 고지문만 만들어 볼 수 있다.
    - 필요한 것: `cargo install cargo-about --locked --features cli`, `gh` 로그인.
 3. `about.toml`의 `accepted`에 없는 라이선스(GPL 등)가 의존성에 들어오면 고지문 생성이 실패한다. 목록에 넣기 전에 그 라이브러리를 써도 되는지 먼저 정한다.
@@ -97,6 +103,7 @@ MIT (저장소 루트 `LICENSE`). 함께 들어간 오픈소스 라이브러리�
 
 - 관리자 권한으로 실행된 프로그램은 끌 수 없다("끄지 못했어요"로 표시).
 - 탐색기(`explorer.exe`)처럼 끄면 Windows 화면이 망가지는 프로그램은 목록에서 빠진다. 설정·계산기 같은 일부 스토어 앱은 `ApplicationFrameHost.exe` 아래에 있어 목록에 안 나올 수 있다.
+- 트레이의 우클릭 메뉴를 펼쳐 둔 동안에는 타이머 판정이 멈출 수 있다. 메뉴를 닫으면 이어진다.
 - 닫기 버튼을 누르면 트레이로 숨는 프로그램(Discord, Steam 등)은 정상 종료 요청으로는 안 꺼지고 30초 뒤 강제 종료된다.
 - PC가 꺼져 있거나 절전 중이었다가 깨어났을 때 시간이 이미 지났으면, 바로 실행하지 않고 경고 60초를 새로 준다.
 
@@ -104,6 +111,8 @@ MIT (저장소 루트 `LICENSE`). 함께 들어간 오픈소스 라이브러리�
 
 - `src/win.rs`: Windows API. 창 목록(`EnumWindows` → 보이고, 주인 창 없고, 도구 창·숨겨진 UWP 창이 아닌 것), 정상 종료(`WM_CLOSE`), 프로세스 찾기(`CreateToolhelp32Snapshot`), 강제 종료(`TerminateProcess`), 절전 막기(`SetThreadExecutionState`), PC 동작(`shutdown.exe /s|/r|/h /t 0`, 절전은 `SetSuspendState`).
 - `src/main.rs`: 화면과 타이머. 타이머 판정은 `App::logic`에서 해서 창을 내려 둬도 돈다. 마감 시각은 `SystemTime`(벽시계)으로 저장한다.
+- `src/tray.rs`: 트레이 아이콘(`tray-icon` 크레이트, MIT/Apache-2.0). 클릭·메뉴는 채널로 `App::logic`에 넘긴다. 창 숨기기는 `ViewportCommand::Visible(false)`이고, eframe 0.37은 숨은 창에서도 `logic`을 부른다. 처음 숨을 때 알림은 크레이트에 기능이 없어 `win.rs`의 `tray_balloon`이 `Shell_NotifyIconW`로 직접 띄운다. 아이콘을 못 만들면 예전처럼 닫기 전에 묻는다.
+- 중복 실행 막기: 이름 있는 이벤트(`Local\off-timer-show`). 두 번째 실행은 이벤트를 켜고 끝나고, 먼저 켜진 쪽 스레드가 받아 창을 연다. 시험 모드는 이름이 달라서 실제 타이머와 섞이지 않는다.
 - 조건 끄기: `win.rs`의 `net_recv_bytes`(`GetIfTable2`, 켜진 실제 장치의 `InOctets` 합 — 필터·가상 장치는 같은 데이터를 겹쳐 세므로 뺀다)와 `cpu_times`(`GetSystemTimes`)를 `Sampler`가 1초마다 읽어 최근 10초 평균을 낸다. `CondRun::check`가 1초마다 판정하고, 맞으면 시간 끄기와 같은 경고 단계로 넘어간다. 판정 로직은 `cargo test`의 단위 테스트로 확인한다. 실제 측정값 확인: `cargo test --release live -- --ignored --nocapture`(14초 동안 받는 속도·CPU 출력).
 - 경고는 별도 창이 아니라 메인 창 안의 상자다. egui 0.37에서 내려 둔 창이 별도 창(immediate viewport)을 만들면 패닉이 나서, 경고 시간에 메인 창을 다시 띄워 맨 위로 고정한다.
 - 한글은 egui 기본 글꼴에 없어서 실행할 때 맑은 고딕(`C:\Windows\Fonts\malgun.ttf`, `malgunbd.ttf`)을 불러온다.

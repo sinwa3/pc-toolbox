@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, NO_ERROR, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, NO_ERROR, WAIT_OBJECT_0,
+    WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_ROW2, MIB_IF_TABLE2,
@@ -18,14 +21,15 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    CreateEventW, GetSystemTimes, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, SetEvent, TerminateProcess, WaitForSingleObject,
 };
+use windows::Win32::UI::Shell::{NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SM_CXSMICON, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, HSTRING, PWSTR};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -271,6 +275,76 @@ pub fn cpu_times() -> Option<(u64, u64)> {
     Some((ft(idle), ft(kernel) + ft(user)))
 }
 
+/// 트레이 아이콘 크기(배율에 따라 16, 20, 24…).
+pub fn small_icon_size() -> u32 {
+    unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32
+}
+
+/// 트레이 아이콘에 Windows 알림을 띄운다. hwnd는 tray-icon이 만든 숨은 창. 띄웠으면 true.
+pub fn tray_balloon(hwnd: *mut std::ffi::c_void, title: &str, text: &str) -> bool {
+    fn put(dst: &mut [u16], s: &str) {
+        let last = dst.len() - 1;
+        for (d, c) in dst[..last].iter_mut().zip(s.encode_utf16()) {
+            *d = c;
+        }
+    }
+    let mut n = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(hwnd),
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    // packed 구조체라 배열을 따로 채운 뒤 넣는다.
+    let (mut t, mut i) = ([0u16; 64], [0u16; 256]);
+    put(&mut t, title);
+    put(&mut i, text);
+    n.szInfoTitle = t;
+    n.szInfo = i;
+    // tray-icon이 아이콘 번호를 알려 주지 않아서(0.27에서는 2) 앞 번호부터 찾는다.
+    // 이 창에는 아이콘이 하나뿐이라 없는 번호는 실패하고 맞는 번호만 성공한다.
+    (1..=8).any(|id| {
+        n.uID = id;
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) }.as_bool()
+    })
+}
+
+fn dry_run() -> bool {
+    std::env::var("OFF_TIMER_DRY_RUN").is_ok_and(|v| v == "1")
+}
+
+/// 먼저 켜진 끄기 타이머가 "창을 열어 달라"는 신호를 받는 이벤트.
+pub struct ShowSignal(Option<isize>);
+
+/// 이미 켜져 있으면 그쪽 창을 열라고 알리고 None. 처음이면 신호를 받을 준비를 해서 돌려준다.
+pub fn single_instance() -> Option<ShowSignal> {
+    // 시험 모드가 실제로 돌고 있는 타이머를 열지 않게 이름을 나눈다.
+    let name = HSTRING::from(if dry_run() { r"Local\off-timer-show-dry" } else { r"Local\off-timer-show" });
+    unsafe {
+        let Ok(h) = CreateEventW(None, false, false, &name) else { return Some(ShowSignal(None)) };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // 나중에 켜진 쪽만 앞으로 나올 권한이 있어서 먼저 켜진 쪽에 넘겨준다.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+            return None;
+        }
+        Some(ShowSignal(Some(h.0 as isize)))
+    }
+}
+
+impl ShowSignal {
+    /// 신호가 올 때마다 f를 부른다(프로그램이 꺼질 때까지 따로 도는 스레드).
+    pub fn listen(self, f: impl Fn() + Send + 'static) {
+        let Some(h) = self.0 else { return };
+        std::thread::spawn(move || {
+            while unsafe { WaitForSingleObject(HANDLE(h as *mut _), INFINITE) } == WAIT_OBJECT_0 {
+                f();
+            }
+        });
+    }
+}
+
 /// 지금 지역 시각을 자정부터의 초로.
 pub fn local_secs_of_day() -> u32 {
     let t = unsafe { GetLocalTime() };
@@ -311,7 +385,7 @@ fn shutdown_exe() -> String {
 /// PC 동작 실행.
 pub fn run_power(action: PcAction, force: bool) -> Result<(), String> {
     // 시험용: 환경 변수 OFF_TIMER_DRY_RUN=1이면 실제로 끄지 않는다.
-    if std::env::var("OFF_TIMER_DRY_RUN").is_ok_and(|v| v == "1") {
+    if dry_run() {
         return Err(format!(
             "시험 모드: 실제로는 {}{}하지 않았어요",
             action.label(),
